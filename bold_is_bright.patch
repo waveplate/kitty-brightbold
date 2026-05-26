@@ -1,0 +1,219 @@
+diff --git a/kitty/cell_defines.glsl b/kitty/cell_defines.glsl
+index ec6459548..a202b207a 100644
+--- a/kitty/cell_defines.glsl
++++ b/kitty/cell_defines.glsl
+@@ -3,6 +3,7 @@
+ #define FG_OVERRIDE_ALGO {FG_OVERRIDE_ALGO}
+ #define TEXT_NEW_GAMMA {TEXT_NEW_GAMMA}
+ 
++#define BOLD_SHIFT {BOLD_SHIFT}
+ #define DECORATION_SHIFT {DECORATION_SHIFT}
+ #define REVERSE_SHIFT {REVERSE_SHIFT}
+ #define STRIKE_SHIFT {STRIKE_SHIFT}
+diff --git a/kitty/cell_vertex.glsl b/kitty/cell_vertex.glsl
+index cabed1495..5cbac3d81 100644
+--- a/kitty/cell_vertex.glsl
++++ b/kitty/cell_vertex.glsl
+@@ -7,7 +7,7 @@
+ layout(std140) uniform CellRenderData {
+     float use_cell_bg_for_selection_fg, use_cell_fg_for_selection_fg, use_cell_for_selection_bg;
+ 
+-    uint default_fg, highlight_fg, highlight_bg, main_cursor_fg, main_cursor_bg, url_color, url_style, inverted, extra_cursor_fg, extra_cursor_bg;
++    uint default_fg, highlight_fg, highlight_bg, main_cursor_fg, main_cursor_bg, url_color, url_style, inverted, extra_cursor_fg, extra_cursor_bg, bold_is_bright;
+ 
+     uint columns, lines, sprites_xnum, sprites_ynum, cursor_shape, cell_width, cell_height;
+     uint cursor_x1, cursor_x2, cursor_y1, cursor_y2;
+@@ -87,17 +87,20 @@ uint one_if_equal_zero_otherwise(int a, int b) { return (1u - uint(zero_or_one(a
+ uint one_if_equal_zero_otherwise(uint a, uint b) { return (1u - uint(zero_or_one(abs(float(a) - float(b))))); }
+ 
+ 
+-uint resolve_color(uint c, uint defval) {
++uint resolve_color(uint c, uint defval, uint is_bold) {
+     // Convert a cell color to an actual color based on the color table
+     int t = int(c & BYTE_MASK);
+     uint is_one = one_if_equal_zero_otherwise(t, 1);
+     uint is_two = one_if_equal_zero_otherwise(t, 2);
+     uint is_neither_one_nor_two = 1u - is_one - is_two;
+-    return is_one * color_table[(c >> 8) & BYTE_MASK] + is_two * (c >> 8) + is_neither_one_nor_two * defval;
++    uint index = (c >> 8) & BYTE_MASK;
++    uint is_ansi_basic = is_one * uint(index < 8u);
++    uint effective_index = index + 8u * bold_is_bright * is_bold * is_ansi_basic;
++    return is_one * color_table[effective_index] + is_two * (c >> 8) + is_neither_one_nor_two * defval;
+ }
+ 
+-vec3 to_color(uint c, uint defval) {
+-    return color_to_vec(resolve_color(c, defval));
++vec3 to_color(uint c, uint defval, uint is_bold) {
++    return color_to_vec(resolve_color(c, defval, is_bold));
+ }
+ 
+ vec3 resolve_dynamic_color(uint c, vec3 special_val, vec3 defval) {
+@@ -305,17 +308,18 @@ void main() {
+     // set cell color indices {{{
+     uvec2 default_colors = uvec2(default_fg, bg_colors0);
+     uint text_attrs = sprite_idx[1];
++    uint is_bold = (text_attrs >> BOLD_SHIFT) & BIT_MASK;
+     uint is_reversed = ((text_attrs >> REVERSE_SHIFT) & BIT_MASK);
+     uint is_inverted = is_reversed + inverted;
+     int fg_index = fg_index_map[is_inverted];
+     int bg_index = 1 - fg_index;
+     int mark = int(text_attrs >> MARK_SHIFT) & MARK_MASK;
+     uint has_mark = uint(step(1, float(mark)));
+-    uint bg_as_uint = resolve_color(colors[bg_index], default_colors[bg_index]);
++    uint bg_as_uint = resolve_color(colors[bg_index], default_colors[bg_index], 0u);
+     bg_as_uint = has_mark * color_table[NUM_COLORS + mark - 1] + (BIT_MASK - has_mark) * bg_as_uint;
+     float cell_has_default_bg = 1.f - step(1.f, abs(float(bg_as_uint - bg_colors0))); // 1 if has default bg else 0
+     vec3 bg = color_to_vec(bg_as_uint);
+-    uint fg_as_uint = resolve_color(colors[fg_index], default_colors[fg_index]);
++    uint fg_as_uint = resolve_color(colors[fg_index], default_colors[fg_index], is_bold);
+     fg_as_uint = has_mark * color_table[NUM_COLORS + MARK_MASK + mark] + (1u - has_mark) * fg_as_uint;
+     vec3 foreground = color_to_vec(fg_as_uint);
+     CellData cell_data = set_vertex_position(foreground, bg);
+@@ -327,7 +331,7 @@ void main() {
+     effective_text_alpha = inactive_text_alpha * if_one_then(has_dim, dim_opacity, 1.0) * if_one_then(
+             has_blink, blink_opacity, 1.0);
+     float in_url = float((is_selected >> 1) & BIT_MASK);
+-    decoration_fg = if_one_then(in_url, color_to_vec(url_color), to_color(colors[2], fg_as_uint));
++    decoration_fg = if_one_then(in_url, color_to_vec(url_color), to_color(colors[2], fg_as_uint, is_bold));
+     // Selection
+     vec3 selection_color = if_one_then(use_cell_bg_for_selection_fg, bg, color_to_vec(highlight_fg));
+     selection_color = if_one_then(use_cell_fg_for_selection_fg, foreground, selection_color);
+diff --git a/kitty/options/definition.py b/kitty/options/definition.py
+index 66545faf4..a840a0536 100644
+--- a/kitty/options/definition.py
++++ b/kitty/options/definition.py
+@@ -2030,6 +2030,15 @@
+     option_type='to_color_or_none',
+     )
+ 
++opt('bold_is_bright', 'no',
++    option_type='to_bool', ctype='bool',
++    long_text='''
++Whether to use the bright colors for bold text. If enabled, text with the bold
++attribute will use the bright variant of the color (e.g. color8 instead of
++color0).
++'''
++    )
++
+ opt('palette_generate', 'fixed', choices=('fixed', 'semantic', 'legacy'), long_text='''
+ How to fill in any colors that are unset (set to :code:`none`) in the 256-color palette.
+ By default, for legacy compatibility, these are set to the fixed set of values used by historic terminals.
+diff --git a/kitty/options/parse.py b/kitty/options/parse.py
+index cf2870707..87a3d9307 100644
+--- a/kitty/options/parse.py
++++ b/kitty/options/parse.py
+@@ -115,6 +115,9 @@ def bell_path(self, val: str, ans: dict[str, typing.Any]) -> None:
+     def bold_font(self, val: str, ans: dict[str, typing.Any]) -> None:
+         ans['bold_font'] = parse_font_spec(val)
+ 
++    def bold_is_bright(self, val: str, ans: dict[str, typing.Any]) -> None:
++        ans['bold_is_bright'] = to_bool(val)
++
+     def bold_italic_font(self, val: str, ans: dict[str, typing.Any]) -> None:
+         ans['bold_italic_font'] = parse_font_spec(val)
+ 
+diff --git a/kitty/options/to-c-generated.h b/kitty/options/to-c-generated.h
+index eb149fb61..4702824b2 100644
+--- a/kitty/options/to-c-generated.h
++++ b/kitty/options/to-c-generated.h
+@@ -1487,6 +1487,19 @@ convert_from_opts_wayland_enable_ime(PyObject *py_opts, Options *opts) {
+     Py_DECREF(ret);
+ }
+ 
++static void
++convert_from_python_bold_is_bright(PyObject *val, Options *opts) {
++    opts->bold_is_bright = PyObject_IsTrue(val);
++}
++
++static void
++convert_from_opts_bold_is_bright(PyObject *py_opts, Options *opts) {
++    PyObject *ret = PyObject_GetAttrString(py_opts, "bold_is_bright");
++    if (ret == NULL) return;
++    convert_from_python_bold_is_bright(ret, opts);
++    Py_DECREF(ret);
++}
++
+ static bool
+ convert_opts_from_python_opts(PyObject *py_opts, Options *opts) {
+     convert_from_opts_font_size(py_opts, opts);
+@@ -1717,5 +1730,7 @@ convert_opts_from_python_opts(PyObject *py_opts, Options *opts) {
+     if (PyErr_Occurred()) return false;
+     convert_from_opts_wayland_enable_ime(py_opts, opts);
+     if (PyErr_Occurred()) return false;
++    convert_from_opts_bold_is_bright(py_opts, opts);
++    if (PyErr_Occurred()) return false;
+     return true;
+ }
+diff --git a/kitty/options/types.py b/kitty/options/types.py
+index 2766de82d..c3c416213 100644
+--- a/kitty/options/types.py
++++ b/kitty/options/types.py
+@@ -67,6 +67,7 @@
+     'bell_on_tab',
+     'bell_path',
+     'bold_font',
++    'bold_is_bright',
+     'bold_italic_font',
+     'box_drawing_scale',
+     'clear_all_mouse_actions',
+@@ -542,6 +543,7 @@ class Options:
+     bell_on_tab: str = '🔔 '
+     bell_path: str | None = None
+     bold_font: FontSpec = FontSpec(family=None, style=None, postscript_name=None, full_name=None, system='auto', axes=(), variable_name=None, features=(), created_from_string='auto')
++    bold_is_bright: bool = False
+     bold_italic_font: FontSpec = FontSpec(family=None, style=None, postscript_name=None, full_name=None, system='auto', axes=(), variable_name=None, features=(), created_from_string='auto')
+     box_drawing_scale: tuple[float, float, float, float] = (0.001, 1.0, 1.5, 2.0)
+     clear_all_mouse_actions: bool = False
+diff --git a/kitty/shaders.c b/kitty/shaders.c
+index 8d9913642..7ee950080 100644
+--- a/kitty/shaders.c
++++ b/kitty/shaders.c
+@@ -466,7 +466,7 @@ cell_update_uniform_block(ssize_t vao_idx, Screen *screen, int uniform_buffer, i
+     struct GPUCellRenderData {
+         GLfloat use_cell_bg_for_selection_fg, use_cell_fg_for_selection_color, use_cell_for_selection_bg;
+ 
+-        GLuint default_fg, highlight_fg, highlight_bg, main_cursor_fg, main_cursor_bg, url_color, url_style, inverted, extra_cursor_fg, extra_cursor_bg;
++        GLuint default_fg, highlight_fg, highlight_bg, main_cursor_fg, main_cursor_bg, url_color, url_style, inverted, extra_cursor_fg, extra_cursor_bg, bold_is_bright;
+ 
+         GLuint columns, lines, sprites_xnum, sprites_ynum, cursor_shape, cell_width, cell_height;
+         GLuint cursor_x1, cursor_x2, cursor_y1, cursor_y2;
+@@ -579,6 +579,7 @@ cell_update_uniform_block(ssize_t vao_idx, Screen *screen, int uniform_buffer, i
+     rd->cell_height = os_window->fonts_data->fcm.cell_height;
+     rd->inactive_text_alpha = inactive_text_alpha;
+     rd->dim_opacity = OPT(dim_opacity);
++    rd->bold_is_bright = OPT(bold_is_bright) ? 1 : 0;
+ 
+ #undef COLOR
+     rd->url_color = OPT(url_color); rd->url_style = OPT(url_style);
+diff --git a/kitty/shaders.py b/kitty/shaders.py
+index 661adc6b1..b165dc24d 100644
+--- a/kitty/shaders.py
++++ b/kitty/shaders.py
+@@ -11,6 +11,7 @@
+ from .fast_data_types import (
+     BGIMAGE_PROGRAM,
+     BLINK,
++    BOLD,
+     BLIT_PROGRAM,
+     CELL_BG_PROGRAM,
+     CELL_FG_PROGRAM,
+@@ -175,6 +176,7 @@ def __call__(self, allow_recompile: bool = False) -> None:
+         cell = program_for('cell')
+         if self.cell_program_replacer is null_replacer:
+             self.cell_program_replacer = MultiReplacer(
++                BOLD_SHIFT=BOLD,
+                 REVERSE_SHIFT=REVERSE,
+                 STRIKE_SHIFT=STRIKETHROUGH,
+                 DIM_SHIFT=DIM,
+diff --git a/kitty/state.h b/kitty/state.h
+index ce0307e70..8868bbf4e 100644
+--- a/kitty/state.h
++++ b/kitty/state.h
+@@ -94,6 +94,7 @@ typedef struct Options {
+ 
+     float text_contrast, text_gamma_adjustment;
+     bool text_old_gamma;
++    bool bold_is_bright;
+ 
+     char *default_window_logo;
+     struct {
